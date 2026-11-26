@@ -117,6 +117,160 @@
   {% endif %}
 </section>
 
+<section class="card" id="acceptance">
+  <h2>⑤ 纸带验收（对着打完的实物分段登记）</h2>
+
+  <h3>第一步：填实物总格数</h3>
+  <form method="post" action="{{ url_for('set_physical_length', tid=tune.id) }}" class="inline-form">
+    <label>实物总格数
+      <input name="physical_length" type="number" min="1" max="100000"
+             value="{{ tune.physical_length if tune.physical_length is not none else '' }}"
+             placeholder="数一下实物" required>
+    </label>
+    <button type="submit">保存格数</button>
+  </form>
+  {% if tune.physical_length is not none and not acceptance.length_match %}
+  <p class="warn">⚠ 实物总格数 {{ tune.physical_length }} 与曲目档案格数
+    {{ tune.strip_length }} 不符：实测照常保留，但暂停孔位对照与交付判定；
+    改成一致且有有效排样后自动重新判定。</p>
+  {% endif %}
+
+  <h3>第二步：分段登记起止拍格与这段看到的全部孔</h3>
+  <form method="post" action="{{ url_for('add_inspection', tid=tune.id) }}">
+    <div class="inline-form seg-form">
+      <label>登记类型
+        <select name="kind">
+          <option value="check">普通检查（与已有读数比对）</option>
+          <option value="recheck">复查（覆盖本范围内此前实测）</option>
+        </select>
+      </label>
+      <label>起格 <input name="start_pos" type="number" min="1"
+             max="{{ tune.physical_length or 100000 }}" required></label>
+      <label>止格 <input name="end_pos" type="number" min="1"
+             max="{{ tune.physical_length or 100000 }}" required></label>
+    </div>
+    <textarea name="holes_text" rows="4" spellcheck="false"
+      placeholder="每行一个这段看到的孔，格式同③补记打孔：拍格 音名&#10;例如：&#10;1 C4&#10;3 C4&#10;5 G4&#10;整段没看到孔就留空——查过的空段也能登记。"></textarea>
+    <button type="submit">保存本段实测</button>
+  </form>
+  <p class="hint">孔位格式与③补记打孔一致（空格/冒号/逗号分隔均可，音名如 C4、F#3）；
+    这里的实测<strong>单独保存</strong>，不会改动③的补记打孔与排样输入。
+    普通检查与此前读数在重叠格不一致时，该格标为待复查；
+    「复查」会按格覆盖区间内此前的实测，区间外记录照用。</p>
+
+  {% if acceptance.deliverable %}
+  <div class="deliverable">✅ 可交付：整条纸带第 1～{{ acceptance.physical_length }} 格均已查完，
+    各次读数一致，且孔位与当前有效排样完全相符（无漏打、无多打）。</div>
+  {% elif not acceptance.comparison_active %}
+  <div class="paused">⏸ <strong>孔位对照与交付判定已暂停。</strong>
+    原因：{% for r in acceptance.pause_reasons %}{{ r }}{% if not loop.last %}；{% endif %}{% endfor %}。
+    已登记的实测全部保留，条件齐备后本页自动重新判定。</div>
+  {% else %}
+  <div class="not-deliverable">
+    <strong>暂不可交付：</strong>
+    <ul>
+      {% for b in acceptance.blockers %}<li>{{ b }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <h3>查验覆盖</h3>
+  {% if tune.physical_length is none %}
+    <p class="hint">先填实物总格数，才能计算未查范围。</p>
+  {% else %}
+    {% set pct = acceptance.inspected_count * 100 / tune.physical_length %}
+    <div class="progress"><div class="progress-bar" style="width: {{ pct }}%"></div></div>
+    <p>已查 <strong>{{ acceptance.inspected_count }}</strong> / {{ tune.physical_length }} 格（{{ pct | round | int }}%）。
+      {% if acceptance.coverage_complete %}
+        <span class="ok-text">整条纸带均已查过。</span>
+      {% else %}
+        未查范围：<strong class="missing-text">{{ uninspected_text }}</strong>
+      {% endif %}
+    </p>
+    {% if acceptance.outside_positions %}
+    <p class="warn">⚠ 有登记落在当前实物总格数之外（格号
+      {{ acceptance.outside_positions | join('、') }}）：记录已保留，
+      但不计入本卷 1～{{ tune.physical_length }} 格的验收。</p>
+    {% endif %}
+  {% endif %}
+
+  <h3>读数冲突 / 待复查格</h3>
+  {% if conflict_details %}
+  <p class="conflict-head">⚠ 重叠范围内以下格两次（或多次）报出的孔有出入，
+    <strong>待复查</strong>；待复查范围：<strong>{{ conflict_ranges_text }}</strong>。
+    可就对应格段提交一次「复查」。</p>
+  <table class="conflict-table">
+    <tr><th>待复查格</th><th>各次仍有效的读数</th></tr>
+    {% for c in conflict_details %}
+    <tr>
+      <td class="conflict-pos">第 {{ c.pos }} 格</td>
+      <td>
+        {% for r in c.readings %}
+          <span class="reading">登记 #{{ r.inspection_id }}（{{ r.kind_label }}）：{{ r.pitches_text }}</span>
+          {% if not loop.last %}<br>{% endif %}
+        {% endfor %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% elif inspection_history %}
+  <p class="ok-text">已登记各段在重叠范围内的读数一致，没有待复查格。</p>
+  {% else %}
+  <p class="hint">尚未登记任何分段实测。</p>
+  {% endif %}
+
+  {% if acceptance.comparison_active %}
+  <h3>与当前有效排样对照（只看无冲突的已查格，已对照 {{ acceptance.compared_clean_cells }} 格）</h3>
+  {% if acceptance.missing_grouped %}
+  <p class="missing-text"><strong>漏打（排样有、纸带上没读到），共 {{ acceptance.missing | length }} 个：</strong></p>
+  <ul class="hole-list" id="acc-missing-list">
+    {% for pos, pitches in acceptance.missing_grouped %}
+    <li>第 {{ pos }} 格：{{ pitches | join('、') }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="ok-text" id="acc-no-missing">无冲突已查格中没有漏打。</p>
+  {% endif %}
+  {% if acceptance.extra_grouped %}
+  <p class="extra-text"><strong>多打（纸带上有、排样没有），共 {{ acceptance.extra | length }} 个：</strong></p>
+  <ul class="hole-list" id="acc-extra-list">
+    {% for pos, pitches in acceptance.extra_grouped %}
+    <li>第 {{ pos }} 格：{{ pitches | join('、') }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="ok-text" id="acc-no-extra">无冲突已查格中没有多打。</p>
+  {% endif %}
+  <p class="hint">未查格与待复查格暂不参与对照，以免把没看清的格误判为漏打/多打。</p>
+  {% endif %}
+
+  <h3>实测登记历史（{{ inspection_history | length }} 条，单独保存）</h3>
+  {% if inspection_history %}
+  <table>
+    <tr><th>#</th><th>类型</th><th>范围</th><th>这段读到的全部孔</th><th>登记时间</th><th></th></tr>
+    {% for h in inspection_history %}
+    <tr>
+      <td>{{ h.id }}</td>
+      <td><span class="badge {{ 'recheck' if h.kind == 'recheck' else 'check' }}">{{ h.kind_label }}</span></td>
+      <td>第 {{ h.start }}～{{ h.end }} 格</td>
+      <td>
+        {% if h.pairs %}{{ h.hole_text }}{% else %}<span class="hint">空段（未见到孔）</span>{% endif %}
+      </td>
+      <td>{{ h.created_at }}</td>
+      <td>
+        <form method="post" action="{{ url_for('delete_inspection', tid=tune.id, iid=h.id) }}"
+              onsubmit="return confirm('确定删除登记 #{{ h.id }}？删除后按剩余登记重新计算。');">
+          <button type="submit" class="link-btn">删除</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="hint">还没有登记过检查段落。</p>
+  {% endif %}
+</section>
+
 <form method="post" action="{{ url_for('delete_tune', tid=tune.id) }}"
       onsubmit="return confirm('确定删除该曲目及其全部数据？');">
   <button type="submit" class="danger">删除曲目</button>

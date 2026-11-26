@@ -18,6 +18,7 @@ import sqlite3
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
                    url_for)
 
+import acceptance as acc
 from solver import Group, solve
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS tunes (
     name TEXT NOT NULL,
     strip_length INTEGER NOT NULL,
     min_spacing INTEGER NOT NULL,
+    physical_length INTEGER,
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -59,6 +61,21 @@ CREATE TABLE IF NOT EXISTS solutions (
     detail TEXT,
     message TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS inspections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tune_id INTEGER NOT NULL REFERENCES tunes(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'check',
+    start_pos INTEGER NOT NULL,
+    end_pos INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS inspection_holes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inspection_id INTEGER NOT NULL REFERENCES inspections(id) ON DELETE CASCADE,
+    pos INTEGER NOT NULL,
+    pitch TEXT NOT NULL,
+    UNIQUE (inspection_id, pos, pitch)
 );
 """
 
@@ -89,6 +106,10 @@ def init_db(seed: bool = True):
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.executescript(SCHEMA)
+    # 轻量迁移：旧库的 tunes 表没有 physical_length 列
+    tune_cols = {r[1] for r in conn.execute("PRAGMA table_info(tunes)")}
+    if "physical_length" not in tune_cols:
+        conn.execute("ALTER TABLE tunes ADD COLUMN physical_length INTEGER")
     if seed and conn.execute("SELECT COUNT(*) FROM tunes").fetchone()[0] == 0:
         seed_demo(conn)
     conn.commit()
@@ -196,6 +217,33 @@ def parse_punches(text: str, strip_length: int) -> list[tuple[int, str]]:
     return out
 
 
+_HOLE_LINE_RE = re.compile(r"^(\d+)\s*[:：,，\s]\s*(\S+)\s*$")
+
+
+def parse_segment_holes(text: str, start: int,
+                        end: int) -> list[tuple[int, str]]:
+    """解析验收分段里看到的孔，格式与补记打孔相同；空文本合法（查过的空段）。
+
+    每个孔的拍格必须落在登记段 [start, end] 内。
+    """
+    out: list[tuple[int, str]] = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        m = _HOLE_LINE_RE.match(ln)
+        if not m:
+            raise ValueError(
+                f"无法解析孔位行：{ln!r}，格式应为「拍格 音名」，"
+                "每行一个；整段无孔时留空即可")
+        pos = int(m.group(1))
+        if not start <= pos <= end:
+            raise ValueError(
+                f"孔位 {pos} 不在本次登记的第 {start}～{end} 格范围内")
+        out.append((pos, normalize_pitch(m.group(2))))
+    return out
+
+
 def parse_meta_form(form) -> tuple[str, int, int]:
     name = (form.get("name") or "").strip() or "未命名曲目"
     try:
@@ -266,6 +314,106 @@ def auto_solve(tid: int):
     return None
 
 
+# ---------------------------------------------------------------- 验收
+
+def load_inspections(tid: int) -> list[acc.Inspection]:
+    """读取该曲目的全部分段实测（含每段孔位），按登记先后（id 升序）。"""
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, kind, start_pos, end_pos, created_at"
+        " FROM inspections WHERE tune_id=? ORDER BY id", (tid,)).fetchall()
+    out: list[acc.Inspection] = []
+    for r in rows:
+        holes: dict[int, frozenset[str]] = {}
+        for h in db.execute(
+                "SELECT pos, pitch FROM inspection_holes"
+                " WHERE inspection_id=? ORDER BY pos, pitch", (r["id"],)):
+            holes.setdefault(h["pos"], frozenset())
+            holes[h["pos"]] = holes[h["pos"]] | {h["pitch"]}
+        out.append(acc.Inspection(
+            id=r["id"], kind=r["kind"], start=r["start_pos"],
+            end=r["end_pos"], holes=holes, created_at=r["created_at"]))
+    return out
+
+
+def current_layout(tune) -> dict | None:
+    """当前有效排样：与曲谱同版本、可行且 detail 可解析；否则 None。
+
+    无解记录、过期版本排样均不可用（页面上收起的旧排样明确标注勿用）。
+    """
+    row = get_db().execute(
+        "SELECT detail FROM solutions"
+        " WHERE tune_id=? AND feasible=1 AND tune_version=?"
+        " ORDER BY id DESC LIMIT 1",
+        (tune["id"], tune["version"])).fetchone()
+    if row is None or not row["detail"]:
+        return None
+    try:
+        detail = json.loads(row["detail"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(detail, dict) or "assignments" not in detail:
+        return None
+    return detail
+
+
+def expected_holes_from_layout(detail: dict) -> set[tuple[int, str]]:
+    """排样要求的全部孔：每个组落在新拍格上的每个音名。"""
+    expected: set[tuple[int, str]] = set()
+    for a in detail.get("assignments", []):
+        for pitch in a.get("notes", []):
+            expected.add((int(a["new"]), pitch))
+    return expected
+
+
+def build_acceptance(tune) -> tuple[acc.AcceptanceState, list[dict], list[dict]]:
+    """组装验收领域状态与模板用的登记历史视图。"""
+    tid = tune["id"]
+    inspections = load_inspections(tid)
+    detail = current_layout(tune)
+    layout_usable = detail is not None
+    expected = expected_holes_from_layout(detail) if detail else None
+    state = acc.evaluate(
+        physical_length=tune["physical_length"],
+        tune_length=tune["strip_length"],
+        layout_usable=layout_usable,
+        expected_holes=expected,
+        inspections=inspections)
+
+    db = get_db()
+    history: list[dict] = []
+    for ins in inspections:
+        pairs = sorted(
+            (pos, p) for pos, pitches in ins.holes.items() for p in pitches)
+        hole_text = "；".join(f"{pos} {p}" for pos, p in pairs)
+        history.append({
+            "id": ins.id,
+            "kind": ins.kind,
+            "kind_label": "复查" if ins.kind == acc.RECHECK else "普通检查",
+            "start": ins.start,
+            "end": ins.end,
+            "created_at": ins.created_at,
+            "pairs": pairs,
+            "hole_count": len(pairs),
+            "hole_text": hole_text,
+        })
+
+    # 待复查格的读数明细（标明来自哪次登记、是普通检查还是复查）
+    conflict_details: list[dict] = []
+    for pos in state.conflict_positions:
+        readings = []
+        for r in state.conflict_readings[pos]:
+            pitches = "、".join(sorted(r.pitches)) if r.pitches else "空（未报孔）"
+            readings.append({
+                "inspection_id": r.inspection_id,
+                "kind_label": "复查" if r.kind == acc.RECHECK else "普通检查",
+                "pitches_text": pitches,
+            })
+        conflict_details.append({"pos": pos, "readings": readings})
+
+    return state, history, conflict_details
+
+
 # ---------------------------------------------------------------- 页面
 
 @app.route("/")
@@ -327,10 +475,17 @@ def tune_page(tid):
             else:
                 to_punch_grouped.append([pos, [pitch]])
 
+    acceptance, inspection_history, conflict_details = build_acceptance(tune)
+
     return render_template(
         "tune.html", tune=tune, punches=punches, groups_text=groups_text,
         latest=latest, latest_detail=latest_detail, old_detail=old_detail,
         to_punch_grouped=to_punch_grouped,
+        acceptance=acceptance,
+        inspection_history=list(reversed(inspection_history)),
+        conflict_details=conflict_details,
+        uninspected_text=acc.format_ranges(acceptance.uninspected_ranges),
+        conflict_ranges_text=acc.format_ranges(acceptance.conflict_ranges),
         max_groups=MAX_GROUPS, max_spacing=MAX_MIN_SPACING)
 
 
@@ -434,6 +589,103 @@ def solve_now(tid):
     else:
         flash(f"无解：{res.message}", "error")
     return redirect(url_for("tune_page", tid=tid))
+
+
+def acceptance_redirect(tid):
+    return redirect(url_for("tune_page", tid=tid) + "#acceptance")
+
+
+@app.route("/tune/<int:tid>/acceptance/physical", methods=["POST"])
+def set_physical_length(tid):
+    db = get_db()
+    tune = load_tune(tid)
+    raw = (request.form.get("physical_length") or "").strip()
+    try:
+        value = int(raw)
+        if not 1 <= value <= 100000:
+            raise ValueError
+    except ValueError:
+        flash("实物总格数须为 1～100000 的整数", "error")
+        return acceptance_redirect(tid)
+    db.execute("UPDATE tunes SET physical_length=? WHERE id=?", (value, tid))
+    db.commit()
+    if value != tune["strip_length"]:
+        flash(
+            f"实物总格数已记为 {value}，与曲目纸带格数 "
+            f"{tune['strip_length']} 不符：实测保留，孔位对照与交付判定暂停，"
+            "改成相符格数并存在有效排样后自动恢复判定", "warn")
+    else:
+        flash(f"实物总格数已记为 {value}，与曲目格数相符", "ok")
+    return acceptance_redirect(tid)
+
+
+@app.route("/tune/<int:tid>/inspections", methods=["POST"])
+def add_inspection(tid):
+    db = get_db()
+    tune = load_tune(tid)
+    physical = tune["physical_length"]
+    if physical is None:
+        flash("请先填写实物总格数，再分段登记检查结果", "error")
+        return acceptance_redirect(tid)
+
+    kind = request.form.get("kind", acc.CHECK)
+    if kind not in (acc.CHECK, acc.RECHECK):
+        kind = acc.CHECK
+    try:
+        start = int((request.form.get("start_pos") or "").strip())
+        end = int((request.form.get("end_pos") or "").strip())
+    except ValueError:
+        flash("起止拍格须为整数", "error")
+        return acceptance_redirect(tid)
+    if not 1 <= start <= end <= physical:
+        flash(
+            f"登记范围须满足 1 ≤ 起 ≤ 止 ≤ 实物总格数（{physical}）",
+            "error")
+        return acceptance_redirect(tid)
+
+    try:
+        holes = parse_segment_holes(
+            request.form.get("holes_text", ""), start, end)
+    except ValueError as e:
+        flash(str(e), "error")
+        return acceptance_redirect(tid)
+
+    cur = db.execute(
+        "INSERT INTO inspections (tune_id, kind, start_pos, end_pos)"
+        " VALUES (?,?,?,?)",
+        (tid, kind, start, end))
+    iid = cur.lastrowid
+    for pos, pitch in holes:
+        db.execute(
+            "INSERT OR IGNORE INTO inspection_holes"
+            " (inspection_id, pos, pitch) VALUES (?,?,?)",
+            (iid, pos, pitch))
+    db.commit()
+
+    state, _hist, _conf = build_acceptance(tune)
+    label = "复查登记" if kind == acc.RECHECK else "普通检查"
+    unique_holes = len(set(holes))
+    msg = f"{label}已保存：第 {start}～{end} 格，读到 {unique_holes} 个孔"
+    if state.conflict_positions:
+        msg += (f"；当前有 {len(state.conflict_positions)} 个格读数有出入、"
+                "待复查")
+        cat = "warn"
+    else:
+        msg += "；重叠范围内读数一致" if kind == acc.CHECK else "；范围内此前实测已被本次复查覆盖"
+        cat = "ok"
+    flash(msg, cat)
+    return acceptance_redirect(tid)
+
+
+@app.route("/tune/<int:tid>/inspections/<int:iid>/delete", methods=["POST"])
+def delete_inspection(tid, iid):
+    db = get_db()
+    load_tune(tid)
+    db.execute(
+        "DELETE FROM inspections WHERE id=? AND tune_id=?", (iid, tid))
+    db.commit()
+    flash("已删除该次登记，有效实测与冲突状态已按剩余登记重新计算", "ok")
+    return acceptance_redirect(tid)
 
 
 @app.route("/tune/<int:tid>/delete", methods=["POST"])

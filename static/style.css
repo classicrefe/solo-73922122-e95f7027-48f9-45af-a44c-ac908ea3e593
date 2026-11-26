@@ -96,3 +96,41 @@ button.link-btn {
 .big { font-size: 20px; color: #5b3a29; }
 .ok-text { color: #2f6427; }
 .hole-list { columns: 2; font-size: 14px; }
+.flash.warn { background: #fdf3d7; border: 1px solid #e0c878; color: #7a5d12; }
+
+/* 纸带验收 */
+.seg-form { margin-bottom: 8px; }
+.seg-form select {
+  border: 1px solid #cfc4ae; border-radius: 4px; padding: 5px 8px; font-size: 14px;
+  background: #fffefaf0;
+}
+.deliverable {
+  background: #e5f2e0; border: 2px solid #5a9e4a; color: #23521b;
+  padding: 12px 16px; border-radius: 8px; font-size: 16px; font-weight: bold;
+  margin: 12px 0;
+}
+.paused {
+  background: #eef1f5; border: 1px solid #aeb9c6; color: #3a4654;
+  padding: 12px 16px; border-radius: 8px; font-size: 14px; margin: 12px 0;
+}
+.not-deliverable {
+  background: #fdf3d7; border: 1px solid #e0c878; color: #7a5d12;
+  padding: 10px 16px; border-radius: 8px; font-size: 14px; margin: 12px 0;
+}
+.not-deliverable ul { margin: 6px 0 0; padding-left: 20px; }
+.progress {
+  height: 10px; background: #ece3d2; border-radius: 5px; overflow: hidden;
+  margin: 6px 0; max-width: 520px;
+}
+.progress-bar { height: 100%; background: #7a5230; }
+.conflict-head { color: #8c2f22; font-size: 14px; }
+.conflict-table td.conflict-pos { font-weight: bold; color: #8c2f22; white-space: nowrap; }
+.conflict-table .reading { font-size: 13px; }
+.missing-text { color: #8c2f22; }
+.extra-text { color: #7a5d12; }
+.badge {
+  display: inline-block; border-radius: 10px; padding: 1px 10px;
+  font-size: 12px; white-space: nowrap;
+}
+.badge.check { background: #e7eef7; color: #2c5a8a; border: 1px solid #b9cde4; }
+.badge.recheck { background: #f3e8f7; color: #6a2c8a; border: 1px solid #d4b9e4; }
